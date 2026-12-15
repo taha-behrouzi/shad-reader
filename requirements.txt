@@ -1,0 +1,5 @@
+# Shad / Rubika API client (unofficial)
+maxrubika>=1.22.0
+
+# Ensures ZoneInfo("Asia/Tehran") works on all platforms (including Windows)
+tzdata>=2024.1

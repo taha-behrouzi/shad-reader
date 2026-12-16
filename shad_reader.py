@@ -1,17 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Shad Reader — Final (AI fixed, redesigned UI)
-=============================================
-Same as before, but the OpenRouter layer now:
-- loads the key from openrouter_config.py
-- surfaces the real HTTP error (401/402/404/429/5xx)
-- retries rate limits with backoff
-- has --test-ai to diagnose connectivity
-- checks the key/balance before the main call
-
-Presentation layer has been polished: better fonts (Vazirmatn from CDN),
-responsive fluid typography, layered shadows, refined animations.
+Shad Reader — Final (AI fixed, redesigned UI + Unread Private Replies)
+=======================================================================
+Same as before, but now also:
+- detects unread messages in private chats
+- shows who sent them and exactly what they said
+- lets you choose who to view/reply to
+- generates a Persian reply with OpenRouter based on your prompt
+- sends the confirmed reply back to that private chat
 """
 
 from __future__ import annotations
@@ -782,6 +779,526 @@ def fetch_today_messages(app: Any, guid: str, since_ts: int) -> list:
     result = [msg for msg in collected.values() if msg_time(msg) >= since_ts]
     result.sort(key=msg_time)
     return result
+
+
+# ============================================================
+# UNREAD PRIVATE CHATS + PERSIAN REPLIES
+# ============================================================
+
+
+def extract_unread_count(obj: Any) -> int | None:
+    if obj is None:
+        return None
+
+    for name in (
+        "unread_count",
+        "unread",
+        "unread_messages",
+        "unread_messages_count",
+        "unreadCount",
+        "new_messages",
+        "new_messages_count",
+        "missed_messages",
+    ):
+        value = pick(obj, name)
+        if value is not None:
+            try:
+                return max(0, int(value))
+            except (TypeError, ValueError):
+                pass
+
+    for nested_name in ("chat", "info", "details"):
+        nested = pick(obj, nested_name)
+        if nested is not None and nested is not obj:
+            result = extract_unread_count(nested)
+            if result is not None:
+                return result
+
+    return None
+
+
+def self_identifiers(me: Any) -> set[str]:
+    ids: set[str] = set()
+    if me is None:
+        return ids
+
+    for name in (
+        "id",
+        "user_id",
+        "user_guid",
+        "object_guid",
+        "guid",
+        "chat_guid",
+    ):
+        value = pick(me, name)
+        if value is not None and str(value).strip():
+            ids.add(str(value).strip())
+
+    return ids
+
+
+def fetch_recent_messages(app: Any, guid: str, limit: int = 30) -> list:
+    batch = None
+    try:
+        if hasattr(app, "get_chat_messages"):
+            try:
+                batch = app.get_chat_messages(guid, sort="FromMax", limit=limit)
+            except TypeError:
+                batch = app.get_chat_messages(guid, limit=limit)
+        elif hasattr(app, "get_last_messages"):
+            batch = app.get_last_messages(guid, limit=limit)
+    except Exception as exc:
+        eprint(f"   ⚠️ دریافت پیام‌های اخیر {guid} ناموفق: {exc}")
+        return []
+
+    messages = normalize_batch(batch)
+    messages.sort(key=msg_time)
+    return messages
+
+
+def send_chat_message(app: Any, guid: str, text: str) -> Any:
+    for fn_name in ("send_message", "send_text_message"):
+        fn = getattr(app, fn_name, None)
+        if fn is None:
+            continue
+
+        try:
+            return fn(guid, text)
+        except TypeError:
+            pass
+        except Exception:
+            raise
+
+        for kwargs in (
+            {"chat_id": guid, "text": text},
+            {"object_guid": guid, "text": text},
+            {"guid": guid, "text": text},
+        ):
+            try:
+                return fn(**kwargs)
+            except TypeError:
+                continue
+            except Exception:
+                raise
+
+    raise RuntimeError("متد ارسال پیام در کتابخانه maxrubika پیدا نشد.")
+
+
+def mark_chat_seen_safe(app: Any, guid: str) -> None:
+    for fn_name in ("seen_chat", "mark_as_read", "seen_messages"):
+        fn = getattr(app, fn_name, None)
+        if fn is None:
+            continue
+        try:
+            fn(guid)
+            return
+        except TypeError:
+            try:
+                fn(chat_id=guid)
+                return
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+
+def find_unread_private_chats(app: Any, me: Any) -> list[dict]:
+    raw = app.get_chats(show_chat_guids=True)
+
+    guids: list[str] = []
+    infos: list = []
+
+    guids_value = pick(raw, "chat_guids", "guids")
+    if isinstance(guids_value, list):
+        guids = [str(x) for x in guids_value if x]
+
+    chats_value = pick(raw, "chats", "items", "data")
+    if isinstance(chats_value, list):
+        infos = chats_value
+
+    if isinstance(raw, list):
+        infos = raw
+
+    if not guids and infos:
+        for info in infos:
+            guid = pick(info, "object_guid", "chat_guid", "guid", "id")
+            if guid:
+                guids.append(str(guid))
+
+    if guids and not infos:
+        infos = fetch_chat_infos(app, guids)
+
+    info_by_guid: dict[str, Any] = {}
+    for info in infos:
+        guid = pick(info, "object_guid", "chat_guid", "guid", "id")
+        if guid:
+            info_by_guid[str(guid)] = info
+
+    me_ids = self_identifiers(me)
+    unread_chats: list[dict] = []
+
+    for index, guid in enumerate(guids):
+        if not guid.startswith("u0"):
+            continue
+        if guid in me_ids:
+            continue
+
+        info = info_by_guid.get(guid)
+        if info is None and index < len(infos):
+            info = infos[index]
+
+        unread = extract_unread_count(info)
+
+        if unread is None:
+            get_info = getattr(app, "get_chat_info", None)
+            if get_info:
+                try:
+                    extra = get_info(guid)
+                    unread = extract_unread_count(extra)
+                    if info is None and extra is not None:
+                        info = extra
+                except Exception:
+                    unread = None
+
+        if not unread:
+            continue
+
+        title = chat_title_from_info(info) if info else "کاربر"
+        unread_chats.append(
+            {
+                "guid": guid,
+                "title": title,
+                "kind": kind_from_guid(guid),
+                "unread_count": unread,
+            }
+        )
+
+    unread_chats.sort(key=lambda c: normalize_fa(c["title"]))
+    return unread_chats
+
+
+def select_unread_messages(messages: list, unread_count: int, me: Any) -> list:
+    if not messages:
+        return []
+    me_ids = self_identifiers(me)
+
+    if unread_count > 0:
+        selected = messages[-unread_count:]
+    else:
+        selected = []
+
+    if not selected:
+        selected = [m for m in messages[-20:] if sender_name(m) not in me_ids]
+
+    return selected
+
+
+def format_unread_line(msg: Any) -> str:
+    when = fmt_time(msg_time(msg))
+    sender = sender_name(msg)
+    text = message_text(msg)
+    media = media_kind(msg)
+
+    if media:
+        label = MEDIA_LABELS.get(media, media)
+        text = (text + " " if text else "") + f"({label})"
+
+    if not text:
+        text = "[بدون متن]"
+
+    prefix = f"[{when}] " if when else ""
+    return f"{prefix}{sender}: {text}"
+
+
+def call_openrouter_text(
+    system_prompt: str,
+    user_prompt: str,
+    api_key: str,
+    model: str,
+    timeout: int = 120,
+    retries: int = 1,
+) -> tuple[str | None, str | None, str | None]:
+    if not api_key or not api_key.strip():
+        return None, "کلید OpenRouter تنظیم نشده است.", None
+    if not model or not model.strip():
+        return None, "شناسه مدل خالی است.", None
+
+    preferred_model = model.strip()
+    candidates = [preferred_model]
+    if preferred_model != "openrouter/free":
+        candidates.append("openrouter/free")
+
+    errors: list[str] = []
+
+    for candidate_index, candidate in enumerate(candidates):
+        payload: dict[str, Any] = {
+            "model": candidate,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 0.4,
+            "max_tokens": 2000,
+        }
+
+        if candidate == "meta/muse-ember-1.1:free":
+            payload["reasoning"] = {"effort": "low"}
+
+        should_try_fallback = False
+
+        for attempt in range(retries + 1):
+            status, body = _openrouter_post(payload, api_key, timeout)
+
+            if status == 200:
+                try:
+                    obj = json.loads(body)
+                except (TypeError, ValueError) as exc:
+                    return (
+                        None,
+                        f"پاسخ ۲۰۰ ولی JSON نامعتبر بود: {exc}",
+                        None,
+                    )
+
+                if isinstance(obj, dict) and obj.get("error"):
+                    message, _ = _openrouter_error(body, status)
+                    return None, f"خطای OpenRouter: {message}", None
+
+                content = _extract_text(obj) if isinstance(obj, dict) else None
+                if content:
+                    cleaned = content.strip().strip('"').strip("'").strip()
+                    return cleaned, None, candidate
+
+                return None, "پاسخ مدل خالی بود.", None
+
+            message, _ = _openrouter_error(body, status)
+            formatted = _format_openrouter_error(status, message, candidate)
+
+            if status in (401, 402, 403, 429):
+                errors.append(f"{candidate}: {formatted}")
+                return None, "\n".join(errors), None
+
+            if (
+                candidate_index == 0
+                and len(candidates) > 1
+                and _model_has_no_endpoint(status, message)
+            ):
+                errors.append(f"{candidate}: {formatted}")
+                should_try_fallback = True
+                break
+
+            if status == 0 or status in (500, 502, 503, 504):
+                if attempt < retries:
+                    wait_seconds = min(2 ** (attempt + 1), 8)
+                    print(f"   ⏳ خطای موقت؛ {wait_seconds} ثانیه بعد دوباره تلاش...")
+                    time.sleep(wait_seconds)
+                    continue
+                errors.append(f"{candidate}: {formatted}")
+                if candidate_index == 0 and len(candidates) > 1 and status >= 500:
+                    should_try_fallback = True
+                break
+
+            errors.append(f"{candidate}: {formatted}")
+            return None, "\n".join(errors), None
+
+        if should_try_fallback:
+            print("   ↪️ تلاش با openrouter/free...")
+            continue
+
+        if errors:
+            break
+
+    return None, "\n".join(errors) if errors else "خطای ناشناخته در AI.", None
+
+
+PRIVATE_REPLY_SYSTEM_PROMPT = (
+    "تو یک دستیار هوشمند برای نوشتن پاسخ پیام‌های خصوصی در پیام‌رسان شاد هستی. "
+    "پیام‌های دریافتی از مخاطب و دستور یا سوال کاربر را می‌بینی. "
+    "باید یک پاسخ فارسی، طبیعی، مؤدبانه و دقیق بنویسی که کاربر بتواند مستقیم برای مخاطب بفرستد. "
+    "قواعد مهم:\n"
+    "- پاسخ باید ۱۰۰٪ فارسی و مناسب چت باشد.\n"
+    "- اگر کاربر در بخش «دستور/سوال کاربر» سوالی پرسیده یا خواسته‌ای دارد، همان را در پاسخ لحاظ کن و به آن پاسخ بده.\n"
+    "- اگر کاربر خواسته چیزی به مخاطب بگویی، همان را با لحن مناسب بیان کن.\n"
+    "- فقط متن نهایی پیام را برگردان؛ هیچ توضیح اضافه، عنوان، یا علامت نقل‌قول ننویس."
+)
+
+
+def generate_persian_reply(
+    contact_name: str,
+    unread_lines: list[str],
+    user_prompt: str,
+    api_key: str,
+    model: str,
+) -> tuple[str | None, str | None, str | None]:
+    context = "\n".join(unread_lines)
+    user_prompt_block = (
+        f"نام مخاطب: {contact_name}\n\n"
+        f"پیام‌های خوانده‌نشده مخاطب:\n{context}\n\n"
+        f"دستور/سوال کاربر:\n{user_prompt}\n\n"
+        "حالا فقط متن پاسخ فارسی نهایی را بنویس."
+    )
+    return call_openrouter_text(
+        system_prompt=PRIVATE_REPLY_SYSTEM_PROMPT,
+        user_prompt=user_prompt_block,
+        api_key=api_key,
+        model=model,
+    )
+
+
+def ask_yes_no(prompt_text: str, default: bool = False) -> bool:
+    while True:
+        raw = input(prompt_text).strip().lower()
+        if raw == "":
+            return default
+        if raw in ("y", "yes", "بله", "ب", "اره", "آره"):
+            return True
+        if raw in ("n", "no", "خیر", "خ", "نه"):
+            return False
+        print("لطفاً بله یا خیر وارد کنید (y/n).")
+
+
+def handle_unread_private_chats(
+    app: Any,
+    me: Any,
+    api_key: str,
+    model: str,
+    no_ai: bool,
+) -> None:
+    unread_chats = find_unread_private_chats(app, me)
+
+    if not unread_chats:
+        print("\n📭 هیچ پیام خوانده‌نشده‌ای در چت‌های خصوصی ندارید.")
+        return
+
+    print("\n" + "=" * 70)
+    print("📬 پیام‌های خوانده‌نشده در چت‌های خصوصی:")
+    print("=" * 70)
+
+    while unread_chats:
+        for index, chat in enumerate(unread_chats, 1):
+            print(
+                f"  {index:>3}) {chat['title']} — "
+                f"{fa_num(chat['unread_count'])} پیام خوانده‌نشده"
+            )
+        print("    0) رد شدن و ادامه به گزارش روزانه")
+
+        raw = input("\nشماره فرد مورد نظر را وارد کنید: ").strip()
+        if raw == "" or raw == "0":
+            print("⏭️ از بخش پیام‌های خوانده‌نشده عبور شد.")
+            return
+
+        if not raw.isdigit():
+            print("شماره نامعتبر است.")
+            continue
+
+        idx = int(raw)
+        if idx < 1 or idx > len(unread_chats):
+            print("شماره نامعتبر است.")
+            continue
+
+        chat = unread_chats.pop(idx - 1)
+        guid = chat["guid"]
+        title = chat["title"]
+        unread_count = chat["unread_count"]
+
+        limit = max(30, unread_count + 10)
+        messages = fetch_recent_messages(app, guid, limit=limit)
+        selected = select_unread_messages(messages, unread_count, me)
+
+        if not selected:
+            print(f"\n⚠️ پیامی برای «{title}» پیدا نشد.")
+            continue
+
+        mark_chat_seen_safe(app, guid)
+
+        print("\n" + "-" * 70)
+        print(f"💬 پیام‌های خوانده‌نشده از {title}:")
+        print("-" * 70)
+
+        unread_lines: list[str] = []
+        for msg in selected:
+            line = format_unread_line(msg)
+            unread_lines.append(line)
+            print(f"  • {line}")
+
+        print("-" * 70)
+
+        if not ask_yes_no("آیا می‌خواهید به این پیام‌ها پاسخ دهید؟ (y/n): "):
+            print("باشه، بدون پاسخ ادامه می‌دهیم.")
+            continue
+
+        while True:
+            prompt_text = input(
+                "\n✍️ دستور یا متن پاسخ خود را وارد کنید "
+                "(اگر سوالی از هوش مصنوعی دارید، بنویسید تا بر اساس آن جواب دهد): "
+            ).strip()
+            if prompt_text:
+                break
+            print("دستور خالی است. دوباره وارد کنید.")
+
+        reply_text: str | None = None
+        used_model = model
+
+        if no_ai:
+            print(
+                "ℹ️ حالت --no-ai فعال است؛ متن دستور شما به‌عنوان پاسخ استفاده می‌شود."
+            )
+            reply_text = prompt_text
+        elif not api_key:
+            print(
+                "⚠️ کلید OpenRouter تنظیم نشده؛ متن دستور شما به‌عنوان پاسخ استفاده می‌شود."
+            )
+            reply_text = prompt_text
+        else:
+            print(f"\n🤖 تولید پاسخ فارسی با هوش مصنوعی ({model})...")
+            generated, error, used_model_ret = generate_persian_reply(
+                contact_name=title,
+                unread_lines=unread_lines,
+                user_prompt=prompt_text,
+                api_key=api_key,
+                model=model,
+            )
+
+            if error:
+                print(f"⚠️ خطا در تولید پاسخ AI:\n{error}")
+                if ask_yes_no("آیا متن خام دستور شما به‌عنوان پاسخ ارسال شود؟ (y/n): "):
+                    reply_text = prompt_text
+                else:
+                    print("ارسال پاسخ لغو شد.")
+                    continue
+            else:
+                reply_text = generated
+                used_model = used_model_ret or model
+
+        if not reply_text:
+            print("متنی برای ارسال تولید نشد.")
+            continue
+
+        print("\n" + "-" * 70)
+        print(f"🤖 متن نهایی پاسخ (مدل: {used_model}):")
+        print(reply_text)
+        print("-" * 70)
+
+        confirm = input("ارسال شود؟ [y=بله / n=خیر / e=ویرایش دستی]: ").strip().lower()
+
+        if confirm in ("e", "edit", "ویرایش"):
+            edited = input("متن نهایی را وارد کنید: ").strip()
+            if not edited:
+                print("متن خالی؛ ارسال لغو شد.")
+                continue
+            reply_text = edited
+        elif confirm not in ("y", "yes", "بله", "ب", "اره", "آره"):
+            print("ارسال لغو شد.")
+            continue
+
+        try:
+            send_chat_message(app, guid, reply_text)
+            print(f"✅ پاسخ با موفقیت برای «{title}» ارسال شد.")
+        except Exception as exc:
+            print(f"❌ ارسال پیام ناموفق بود: {type(exc).__name__}: {exc}")
+
+        if not unread_chats:
+            print("\n✅ دیگر پیام خوانده‌نشده‌ای در چت‌های خصوصی نمانده است.")
+            return
 
 
 # ============================================================
@@ -2556,6 +3073,16 @@ def main() -> int:
         with Shad(SESSION_NAME, platform="shad_pwa") as app:
             me = ensure_login(app, args.phone)
             print(f"👤 حساب: {account_name(me)}")
+
+            try:
+                handle_unread_private_chats(app, me, api_key, model, args.no_ai)
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:
+                eprint(
+                    f"⚠️ خطا در بخش پیام‌های خوانده‌نشده خصوصی: "
+                    f"{type(exc).__name__}: {exc}"
+                )
 
             print("\n📥 دریافت فهرست چت‌ها...")
             chats = collect_chats(app)

@@ -3203,7 +3203,7 @@ def main() -> int:
                     pass
 
     except KeyboardInterrupt:
-        print("\n⛔ اجرا توسط کاربر متوقف شد.")
+        print("\n اجرا توسط کاربر متوقف شد.")
         return 130
     except Exception as exc:
         eprint(f"\n❌ خطا: {type(exc).__name__}: {exc}")
